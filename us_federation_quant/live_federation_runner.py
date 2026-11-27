@@ -32,7 +32,7 @@ if os.name == "nt":
     import msvcrt
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -182,8 +182,9 @@ signal.signal(signal.SIGTERM, handle_shutdown)
 class USFederationQuantRuntime:
     """Master Institutional Runtime coordinating Federation Hub, Quad-Titan Engine, and MT5."""
 
-    # Microstructure Patches: Toxic Hours Blacklist ({0, 6, 18, 23} UTC)
-    TOXIC_HOURS: set = {0, 6, 18, 23}
+    # Microstructure Patches: Toxic Hours Blacklist ({0, 6, 18, 21, 22, 23} UTC)
+    # Bao gồm cả khung giờ chuyển giao phiên và khung giờ giãn spread Swap Rollover (21:00 - 23:00 UTC / 04:00 - 06:00 ICT)
+    TOXIC_HOURS: set = {0, 6, 18, 21, 22, 23}
 
     def __init__(self, initial_capital_usd: float = 10_000.0):
         self.hub = FederationHub(secret_key="FEDERATION_SUPREME_SEAL")
@@ -206,10 +207,10 @@ class USFederationQuantRuntime:
             f"Toàn bộ 31 mã Blacklist (Crypto, Cổ phiếu rủi ro cao, Scalp thô M15) đã bị khóa cứng."
         )
 
-        # Institutional Target & Circuit Breaker Controls ($100 USD/day ~ 1.0% NAV)
-        self.DAILY_PROFIT_TARGET_USD = 120.0
-        self.MAX_POD_DAILY_DRAWDOWN_PCT = 1.5   # Circuit breaker Level 1: pause pod if DD > 1.5%
-        self.MAX_ACCOUNT_DAILY_DRAWDOWN_PCT = 2.0 # Circuit breaker Level 2: halt session if account DD > 2.0%
+        # Institutional Target & Circuit Breaker Controls ($30.0 USD/day ~ Stage 1 Recovery Target)
+        self.DAILY_PROFIT_TARGET_USD = 30.0     # Institutional Stage 1 Target: $30/day (~$150/week, PF > 1.35)
+        self.MAX_POD_DAILY_DRAWDOWN_PCT = 1.0   # Circuit breaker Level 1: pause pod if DD > 1.0%
+        self.MAX_ACCOUNT_DAILY_DRAWDOWN_PCT = 1.5 # Circuit breaker Level 2: halt session if account DD > 1.5% (Max Intraday DD <= 1.5%)
         self.session_start_equity: Optional[float] = None
         self.session_day: Optional[str] = None
         self.pod_session_pnl: Dict[str, float] = {}
@@ -233,7 +234,7 @@ class USFederationQuantRuntime:
         self._tier2_locked_tickets: Set[int] = set()  # Trụ cột 4: Miễn nhiễm Stagnation Exit 4h cho các vị thế đã khóa lãi +5$ USD
         self._profit_ladder_locked_tickets: Set[int] = set()  # Bậc thang Khóa Lãi 3 Tầng: Miễn nhiễm Stagnation tuyệt đối
         self.ELITE_ALPHA_SYMBOLS: Set[str] = {"USDCHF", "AUDUSD", "NZDUSD", "EURAUD", "EURJPY", "GBPCHF"}
-        self.ALPHA_BOOSTER_MULTIPLIER: float = 1.6    # Hệ số đòn bẩy Alpha cho nhóm Elite under $14.50 Cap
+        self.ALPHA_BOOSTER_MULTIPLIER: float = 1.0    # Tắt Lot Booster (hệ số 1.0) để đồng nhất rủi ro toàn danh mục, triệt tiêu bẫy đỉnh hiệu suất
 
         # 8c. Daily EOD Clean & Max Holding Time (Skill 07 Enhanced)
         self.MAX_HOLD_HOURS: float = 18.0             # Giới hạn thời gian giữ lệnh tối đa 18.0h
@@ -244,8 +245,8 @@ class USFederationQuantRuntime:
         try:
             import importlib
             ml_mod = importlib.import_module("us_federation_quant.01_congress_alpha.ml_engine.model_inference_service")
-            self.ml_service = ml_mod.ModelInferenceService(prob_threshold=0.52)
-            logger.info("🧠 [ML ENGINE ACTIVE] Đã kích hoạt ModelInferenceService (Meta-Labeling AFML & Fractional Kelly, Threshold 52%).")
+            self.ml_service = ml_mod.ModelInferenceService(prob_threshold=0.55)
+            logger.info("🧠 [ML ENGINE ACTIVE] Đã kích hoạt ModelInferenceService (Meta-Labeling AFML & Fractional Kelly, Optimal Pareto Threshold 55%).")
         except Exception as e:
             logger.warning(f"⚠️ Failed to initialize ModelInferenceService: {e}")
             self.ml_service = None
@@ -489,6 +490,15 @@ class USFederationQuantRuntime:
             )
             return executed_trades
 
+        # Logic 1aa (Major US & Global Market Holiday Blackout - Thanksgiving / Black Friday / Christmas):
+        is_holiday, holiday_reason = self.is_major_market_holiday(now_dt)
+        if is_holiday:
+            logger.info(
+                f"🛡️ [HOLIDAY LIQUIDITY BLACKOUT] {now_dt.strftime('%Y-%m-%d %H:%M')} UTC: "
+                f"{holiday_reason}. Khóa mở vị thế mới để tránh bẫy thanh khoản suy kiệt và giãn spread."
+            )
+            return executed_trades
+
         # Logic 1b (Zero Weekend Hold - Friday Entry Lock):
         # Chặn toàn bộ việc mở vị thế mới vào Thứ Sáu từ 19:00 UTC (và từ 18:00 UTC cho Chỉ số)
         # để đảm bảo toàn bộ vị thế có đủ thời gian chạm TP hoặc đóng sạch trước giờ đóng sàn cuối tuần.
@@ -602,6 +612,23 @@ class USFederationQuantRuntime:
                 gbp_positions = [p for p in self.mt5_mgr.get_positions() if "GBP" in p["symbol"].upper()]
                 if len(gbp_positions) >= 2:
                     continue
+
+            # Logic 1d: Asian Session Noise Gatekeeper for European Assets
+            # During Asian session (01:00 <= now_dt.hour < 06:00 UTC / 08:00 - 13:00 ICT),
+            # pure European currency pairs (EURUSD, GBPUSD, EURGBP, USDCHF, GBPCHF) lack institutional liquidity
+            # and oscillate aimlessly in tight channels, triggering noise whipsaws and premature cuts.
+            # Require active European market hours (>= 06:00 UTC / 13:00 ICT) or Pacific/Asian pairs (AUD, NZD, JPY, CAD).
+            is_european_only = any(
+                actual_symbol.upper().startswith(p) or actual_symbol.upper().replace("M", "") == p
+                for p in ["EURUSD", "GBPUSD", "EURGBP", "USDCHF", "GBPCHF"]
+            )
+            if is_european_only and (1 <= now_dt.hour < 6):
+                logger.info(
+                    f"🛡️ [ASIAN SESSION NOISE VETO] {pod.state_id} ({actual_symbol}): "
+                    f"Tạm ngắt mở lệnh mới trên các cặp Châu Âu thuần trong phiên Á ({now_dt.hour:02d}:{now_dt.minute:02d} UTC / {now_dt.hour+7:02d}h ICT). "
+                    f"Chờ phiên London mở cửa (06:00 UTC / 13:00 ICT) để đón sóng có thanh khoản thật."
+                )
+                continue
 
             # Logic 2 (US Index NY Session Gate & Trụ cột 3 NYSE Opening Bell Blackout)
             is_us_index = any(idx in actual_symbol.upper() for idx in ["USTEC", "US30", "US100", "US500"])
@@ -835,11 +862,9 @@ class USFederationQuantRuntime:
                     tp_dist = max(2.5 * atr_14, sl_dist * 1.5)
                     sl_points = max(sl_dist / max(pt, 1e-6), 10.0)
 
-                    # Ngân sách rủi ro: $11.25 cho Elite Alpha, $7.50 cho base FX, trần $14.50
+                    # Ngân sách rủi ro đồng nhất: $7.50 cho toàn bộ FX tiêu chuẩn (triệt tiêu bẫy đỉnh hiệu suất), $14.50 cho Chỉ số
                     if is_index:
                         symbol_max_risk = getattr(self, "MAX_HARD_RISK_USD", 14.50)
-                    elif is_elite:
-                        symbol_max_risk = 11.25
                     else:
                         symbol_max_risk = 7.50
 
@@ -849,13 +874,13 @@ class USFederationQuantRuntime:
                         max_risk_usd=symbol_max_risk,
                     )
 
-                    # Carver Tier-A Elite Alpha Sizing under Hard Risk Cap <= $14.50
-                    if is_elite and not is_index:
+                    # Enforce Hard Risk Cap <= $14.50 (hoặc symbol_max_risk) cho toàn bộ lệnh
+                    if not is_index:
                         risk_adjusted_lots = self.enforce_hard_risk_cap(
-                            actual_symbol, risk_adjusted_lots, sl_dist, max_risk_usd=getattr(self, "MAX_HARD_RISK_USD", 14.50)
+                            actual_symbol, risk_adjusted_lots, sl_dist, max_risk_usd=symbol_max_risk
                         )
                         logger.info(
-                            f"🚀 [ELITE ALPHA SIZING] {actual_symbol}: "
+                            f"🛡️ [UNIFORM RISK SIZING] {actual_symbol}: "
                             f"Khối lượng {risk_adjusted_lots}L (Ngân sách ${symbol_max_risk:.2f}, SL dist {sl_dist / pip_unit:.1f} pips, Trần rủi ro <= ${getattr(self, 'MAX_HARD_RISK_USD', 14.50):.2f})."
                         )
 
@@ -1446,6 +1471,20 @@ class USFederationQuantRuntime:
                     rem = int(cooldown_sec - time_since_exit)
                     return False, f"VETO_ANTI_CHASING_COOLDOWN: Cooldown còn {rem}s trên {clean_sym} (Chống fomo/đu đỉnh đáy sau đóng lệnh)"
 
+            # Check 1b: Symbol-Level Daily 2-SL Calendar Lockout (Triệt hạ bẫy xu hướng xấu cả ngày như trường hợp AUDUSD)
+            # Nếu một mã đã dính từ 2 lệnh thua (SL) trở lên trong cùng ngày UTC, khóa toàn bộ việc mở lệnh mã đó đến hết ngày UTC.
+            utc_day_start_ts = datetime.fromtimestamp(current_ts, tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            today_closed_deals = [d for d in closed_deals if float(getattr(d, 'time', 0)) >= utc_day_start_ts]
+            today_sl_deals = [d for d in today_closed_deals if float(getattr(d, 'profit', 0.0)) < 0]
+            if len(today_sl_deals) >= self.MAX_CONSECUTIVE_SL_SAME_DIR:
+                seconds_until_eod_utc = int(86400 - (current_ts % 86400))
+                rem_h = seconds_until_eod_utc // 3600
+                rem_m = (seconds_until_eod_utc % 3600) // 60
+                return False, (
+                    f"VETO_DAILY_SYMBOL_LOCKOUT: Symbol {clean_sym} đã chạm {len(today_sl_deals)} SL trong ngày hôm nay "
+                    f"(từ 00:00 UTC). Khóa giao dịch cặp này đến hết ngày UTC (còn {rem_h}h{rem_m}m) để triệt tiêu bẫy đu đỉnh đáy!"
+                )
+
             # Check 2: Same-Direction 2-SL Lockout 2 giờ (7200s)
             if len(closed_deals) >= 2:
                 d1 = closed_deals[-2]
@@ -1961,6 +2000,49 @@ class USFederationQuantRuntime:
             dt_utc = dt_utc.replace(tzinfo=timezone.utc)
         offset_hours = 3 if cls.is_us_dst(dt_utc) else 2
         return dt_utc + timedelta(hours=offset_hours)
+
+    @classmethod
+    def is_major_market_holiday(cls, dt_utc: Optional[datetime] = None) -> Tuple[bool, str]:
+        """
+        Institutional Market Holiday & Liquidity Shock Blackout:
+        Chặn mở vị thế mới trong các dịp nghỉ lễ lớn của thị trường Mỹ & Toàn cầu
+        khi thanh khoản bốc hơi, spread giãn mạnh và các mô hình mean-reversion thất bại.
+        Returns: (is_holiday_blackout: bool, reason: str).
+        """
+        if dt_utc is None:
+            dt_utc = datetime.now(timezone.utc)
+
+        month = dt_utc.month
+        day = dt_utc.day
+        hour = dt_utc.hour
+        weekday = dt_utc.weekday()  # 0=Monday, 3=Thursday, 4=Friday
+
+        # 1. US Thanksgiving: Thứ Năm lần thứ 4 của tháng 11 (22 <= day <= 28)
+        if month == 11 and weekday == 3 and (22 <= day <= 28):
+            return True, f"US Thanksgiving Holiday (Thanh khoản suy kiệt - Thị trường Mỹ đóng cửa)"
+
+        # 2. US Black Friday: Thứ Sáu ngay sau Thanksgiving (23 <= day <= 29) từ 17:00 UTC (12:00 EST đóng sớm)
+        if month == 11 and weekday == 4 and (23 <= day <= 29) and hour >= 17:
+            return True, f"US Black Friday Early Close (17:00 UTC - Sàn giao dịch Mỹ đóng cửa sớm)"
+
+        # 3. Giáng Sinh (Christmas Season): 24/12 (từ 17:00 UTC), 25/12 & 26/12 (cả ngày)
+        if month == 12:
+            if day == 24 and hour >= 17:
+                return True, f"Christmas Eve Early Close (Thanh khoản rỗng trước lễ Giáng Sinh)"
+            if day in (25, 26):
+                return True, f"Christmas / Boxing Day Global Bank Holiday"
+            if day == 31 and hour >= 17:
+                return True, f"New Year Eve Early Close"
+
+        # 4. Năm mới (New Year): 01/01
+        if month == 1 and day == 1:
+            return True, f"New Year Day Global Bank Holiday"
+
+        # 5. Quốc khánh Mỹ (US Independence Day): 04/07
+        if month == 7 and day == 4:
+            return True, f"US Independence Day Holiday"
+
+        return False, ""
 
     @classmethod
     def is_friday_or_weekend_curfew(cls, dt_utc: Optional[datetime] = None) -> bool:
